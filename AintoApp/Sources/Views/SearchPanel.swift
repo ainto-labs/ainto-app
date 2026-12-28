@@ -72,7 +72,19 @@ final class SearchPanel: NSPanel {
             self?.grabSelectionFromPreviousApp(completion: completion)
         }
 
+        NotificationCenter.default.addObserver(
+            self,
+            selector: #selector(contentDidResize),
+            name: NSWindow.didResizeNotification,
+            object: self
+        )
+
         viewModel.loadAISettings()
+    }
+
+    @objc private func contentDidResize() {
+        guard isVisible else { return }
+        settleTop()
     }
 
     /// Whether the user has ever positioned the panel manually.
@@ -85,19 +97,10 @@ final class SearchPanel: NSPanel {
         // Pick up any Settings change to the AI master switch.
         viewModel.loadAISettings()
 
-        if !hasUserPosition {
-            let screen = NSScreen.screens.first(where: {
-                NSMouseInRect(NSEvent.mouseLocation, $0.frame, false)
-            }) ?? NSScreen.main ?? NSScreen.screens.first
-
-            if let screen {
-                let screenFrame = screen.visibleFrame
-                let x = screenFrame.midX - frame.width / 2
-                let y = screenFrame.maxY - (screenFrame.height * 0.25)
-                setFrameOrigin(NSPoint(x: x, y: y))
-                homeTopInset = screenFrame.maxY - frame.maxY
-            }
-            hasUserPosition = true
+        if !hasUserPosition || reachableScreen == nil {
+            moveToHome()
+        } else {
+            settleTop()
         }
 
         // Do NOT call NSApp.activate — keep the previous app focused
@@ -105,6 +108,22 @@ final class SearchPanel: NSPanel {
         viewModel.selectAll()
         // Pick up apps installed/removed since the last time the panel opened.
         viewModel.refreshApps()
+    }
+
+    /// Default position, on the screen with the mouse.
+    private func moveToHome() {
+        let screen = NSScreen.screens.first(where: {
+            NSMouseInRect(NSEvent.mouseLocation, $0.frame, false)
+        }) ?? NSScreen.main ?? NSScreen.screens.first
+        guard let visible = screen?.visibleFrame else { return }
+
+        if !hasUserPosition {
+            homeTopInset = visible.height * 0.25 - frame.height
+            hasUserPosition = true
+        }
+        chosenTop = visible.maxY - homeTopInset
+        setFrameOrigin(NSPoint(x: visible.midX - frame.width / 2, y: chosenTop - frame.height))
+        settleTop()
     }
 
     func hidePanel() {
@@ -270,8 +289,11 @@ final class SearchPanel: NSPanel {
 
     /// Distance from the top of the screen to the panel where it first opened.
     private var homeTopInset: CGFloat = 0
-    /// Mouse position and panel origin when the current drag started.
-    private var dragStart: (mouse: NSPoint, origin: NSPoint)?
+    /// Top edge the user last left the panel at. The panel sits higher than
+    /// this while its content is too tall to fit below it.
+    private var chosenTop: CGFloat = 0
+    /// Mouse position and the panel's top left corner when the drag started.
+    private var dragStart: (mouse: NSPoint, topLeft: NSPoint)?
     private var lastSnap: SnapGuides.Result?
     private var grabCursorView: GrabCursorView?
     private var pendingGrabCursor: DispatchWorkItem?
@@ -300,7 +322,7 @@ final class SearchPanel: NSPanel {
 
     private func beginDrag() {
         hideActionPanel()
-        dragStart = (NSEvent.mouseLocation, frame.origin)
+        dragStart = (NSEvent.mouseLocation, NSPoint(x: frame.minX, y: frame.maxY))
         showGrabCursor()
         grabCursorView?.isGrabbing = true
     }
@@ -309,15 +331,20 @@ final class SearchPanel: NSPanel {
         guard let dragStart else { return }
         let mouse = NSEvent.mouseLocation
         var target = frame
-        target.origin.x = dragStart.origin.x + mouse.x - dragStart.mouse.x
-        target.origin.y = dragStart.origin.y + mouse.y - dragStart.mouse.y
+        target.origin.x = dragStart.topLeft.x + mouse.x - dragStart.mouse.x
+        target.origin.y = dragStart.topLeft.y + mouse.y - dragStart.mouse.y - frame.height
 
         guard let screen = NSScreen.screens.first(where: { NSMouseInRect(mouse, $0.frame, false) }) else {
+            chosenTop = target.maxY
             setFrameOrigin(target.origin)
             return
         }
 
-        let guides = SnapGuides(visibleFrame: screen.visibleFrame, homeTopInset: homeTopInset)
+        let guides = SnapGuides(
+            visibleFrame: screen.visibleFrame,
+            homeTopInset: homeTopInset,
+            lowestTop: lowestTop(on: screen)
+        )
         let snap = guides.snap(target)
         let isNewSnap = (snap.snapsCenterX && lastSnap?.snapsCenterX != true)
             || (snap.snapsCenterY && lastSnap?.snapsCenterY != true)
@@ -328,6 +355,7 @@ final class SearchPanel: NSPanel {
         }
         lastSnap = snap
 
+        chosenTop = snap.origin.y + frame.height
         setFrameOrigin(snap.origin)
         snapGuideOverlay.show(guides, snapped: snap, on: screen, below: self)
     }
@@ -338,6 +366,38 @@ final class SearchPanel: NSPanel {
         lastSnap = nil
         snapGuideOverlay.hide()
         grabCursorView?.isGrabbing = false
+    }
+
+    /// The screen showing enough of the search bar to grab, if any. There is
+    /// none once the display the panel was on is unplugged.
+    private var reachableScreen: NSScreen? {
+        let bar = NSRect(
+            x: frame.minX,
+            y: frame.maxY - Theme.searchBarHeight,
+            width: frame.width,
+            height: Theme.searchBarHeight
+        )
+        return NSScreen.screens.first {
+            let shown = $0.visibleFrame.intersection(bar)
+            return shown.width >= 100 && shown.height >= bar.height / 2
+        }
+    }
+
+    /// Lowest the top edge can go without content running off the screen.
+    /// Always leaves room for the full result list, so the search bar stays
+    /// put as results come and go.
+    private func lowestTop(on screen: NSScreen) -> CGFloat {
+        let visible = screen.visibleFrame
+        return min(visible.minY + max(frame.height, Theme.fullListPanelHeight), visible.maxY)
+    }
+
+    /// Puts the top edge where the user left it, or higher if the content
+    /// wouldn't fit below it.
+    private func settleTop() {
+        guard let screen = reachableScreen else { return }
+        let top = max(chosenTop, lowestTop(on: screen))
+        guard abs(frame.maxY - top) > 0.5 else { return }
+        setFrameOrigin(NSPoint(x: frame.minX, y: top - frame.height))
     }
 
     /// Waits briefly before showing the hand, so shortcuts such as ⌘K don't

@@ -8,6 +8,8 @@ struct SnapGuides {
     let centerY: CGFloat
     /// Height of the panel's top edge when it first opens.
     let homeTop: CGFloat
+    /// The panel's top edge can't be dragged below this.
+    let lowestTop: CGFloat
 
     struct Result {
         var origin: NSPoint
@@ -16,14 +18,17 @@ struct SnapGuides {
         var snapsHomeTop = false
     }
 
-    init(visibleFrame: NSRect, homeTopInset: CGFloat) {
+    init(visibleFrame: NSRect, homeTopInset: CGFloat, lowestTop: CGFloat) {
         centerX = visibleFrame.midX
         centerY = visibleFrame.midY
         homeTop = visibleFrame.maxY - homeTopInset
+        self.lowestTop = lowestTop
     }
 
     /// Each axis snaps on its own, so the panel can slide along a guide.
-    func snap(_ frame: NSRect) -> Result {
+    func snap(_ dragged: NSRect) -> Result {
+        var frame = dragged
+        frame.origin.y = max(frame.origin.y, lowestTop - frame.height)
         var result = Result(origin: frame.origin)
 
         if abs(frame.midX - centerX) <= Self.threshold {
@@ -31,8 +36,9 @@ struct SnapGuides {
             result.snapsCenterX = true
         }
 
-        let toCenter = abs(frame.midY - centerY)
-        let toHome = abs(frame.maxY - homeTop)
+        let centeredTop = centerY + frame.height / 2
+        let toCenter = centeredTop >= lowestTop ? abs(frame.maxY - centeredTop) : .infinity
+        let toHome = homeTop >= lowestTop ? abs(frame.maxY - homeTop) : .infinity
         if min(toCenter, toHome) <= Self.threshold {
             if toCenter <= toHome {
                 result.origin.y = centerY - frame.height / 2
@@ -125,8 +131,16 @@ private final class SnapGuideView: NSView {
 /// Covers the panel while it can be grabbed. The SwiftUI views underneath
 /// set their own cursors, which would replace the hand on every mouse move.
 final class GrabCursorView: NSView {
+    /// How long the hand shows before the hint joins it. Someone who already
+    /// knows the gesture has started dragging by then.
+    private static let hintDelay: TimeInterval = 0.6
+
+    private var hint: DragHintView?
+    private var pendingHint: DispatchWorkItem?
+
     var isGrabbing = false {
         didSet {
+            if isGrabbing { dismissHint() }
             window?.invalidateCursorRects(for: self)
             applyCursor()
         }
@@ -140,12 +154,72 @@ final class GrabCursorView: NSView {
 
     override func viewDidMoveToWindow() {
         super.viewDidMoveToWindow()
-        applyCursor()
+        if window == nil {
+            dismissHint()
+        } else {
+            applyCursor()
+            scheduleHint()
+        }
+    }
+
+    private func scheduleHint() {
+        let task = DispatchWorkItem { [weak self] in self?.showHint() }
+        pendingHint = task
+        DispatchQueue.main.asyncAfter(deadline: .now() + Self.hintDelay, execute: task)
+    }
+
+    private func showHint() {
+        let view = DragHintView()
+        view.translatesAutoresizingMaskIntoConstraints = false
+        view.alphaValue = 0
+        addSubview(view)
+        NSLayoutConstraint.activate([
+            view.centerXAnchor.constraint(equalTo: centerXAnchor),
+            view.centerYAnchor.constraint(equalTo: centerYAnchor),
+        ])
+        hint = view
+        NSAnimationContext.runAnimationGroup { context in
+            context.duration = 0.15
+            view.animator().alphaValue = 1
+        }
+    }
+
+    private func dismissHint() {
+        pendingHint?.cancel()
+        pendingHint = nil
+        hint?.removeFromSuperview()
+        hint = nil
     }
 
     /// Cursor rects only take effect once the mouse moves.
     private func applyCursor() {
         guard let window, window.frame.contains(NSEvent.mouseLocation) else { return }
         cursor.set()
+    }
+}
+
+/// "Drag to move" pill shown over the panel while ⌘ is held.
+private final class DragHintView: NSView {
+    init() {
+        super.init(frame: .zero)
+        wantsLayer = true
+        layer?.backgroundColor = NSColor(white: 0.1, alpha: 0.9).cgColor
+        layer?.cornerRadius = 16
+
+        let label = NSTextField(labelWithString: "Drag to move")
+        label.font = .systemFont(ofSize: 13, weight: .medium)
+        label.textColor = .white
+        label.translatesAutoresizingMaskIntoConstraints = false
+        addSubview(label)
+        NSLayoutConstraint.activate([
+            heightAnchor.constraint(equalToConstant: 32),
+            label.centerYAnchor.constraint(equalTo: centerYAnchor),
+            label.leadingAnchor.constraint(equalTo: leadingAnchor, constant: 16),
+            label.trailingAnchor.constraint(equalTo: trailingAnchor, constant: -16),
+        ])
+    }
+
+    required init?(coder: NSCoder) {
+        fatalError("init(coder:) is not supported")
     }
 }
