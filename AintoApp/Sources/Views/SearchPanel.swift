@@ -37,7 +37,6 @@ final class SearchPanel: NSPanel {
         self.contentView = hostingView
         self.level = .floating
         self.collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary]
-        self.isMovableByWindowBackground = true
         self.isOpaque = false
         self.backgroundColor = .clear
         self.hasShadow = true
@@ -96,6 +95,7 @@ final class SearchPanel: NSPanel {
                 let x = screenFrame.midX - frame.width / 2
                 let y = screenFrame.maxY - (screenFrame.height * 0.25)
                 setFrameOrigin(NSPoint(x: x, y: y))
+                homeTopInset = screenFrame.maxY - frame.maxY
             }
             hasUserPosition = true
         }
@@ -266,12 +266,116 @@ final class SearchPanel: NSPanel {
     // NSPanel override: allow key events even when app is not active
     override var canBecomeKey: Bool { true }
 
+    // MARK: - Dragging
+
+    /// Distance from the top of the screen to the panel where it first opened.
+    private var homeTopInset: CGFloat = 0
+    /// Mouse position and panel origin when the current drag started.
+    private var dragStart: (mouse: NSPoint, origin: NSPoint)?
+    private var lastSnap: SnapGuides.Result?
+    private var grabCursorView: GrabCursorView?
+    private var pendingGrabCursor: DispatchWorkItem?
+    private lazy var snapGuideOverlay = SnapGuideOverlay()
+
+    /// ⌘-drag moves the panel from anywhere on it. Plain drags stay with the
+    /// content, which uses them to select text and press buttons.
+    override func sendEvent(_ event: NSEvent) {
+        switch event.type {
+        case .flagsChanged:
+            updateGrabCursor(for: event.modifierFlags)
+            super.sendEvent(event)
+        case .leftMouseDown where event.modifierFlags.contains(.command):
+            beginDrag()
+        case .leftMouseDragged where dragStart != nil:
+            continueDrag()
+        case .leftMouseUp where dragStart != nil:
+            endDrag()
+            if !event.modifierFlags.contains(.command) {
+                hideGrabCursor()
+            }
+        default:
+            super.sendEvent(event)
+        }
+    }
+
+    private func beginDrag() {
+        hideActionPanel()
+        dragStart = (NSEvent.mouseLocation, frame.origin)
+        showGrabCursor()
+        grabCursorView?.isGrabbing = true
+    }
+
+    private func continueDrag() {
+        guard let dragStart else { return }
+        let mouse = NSEvent.mouseLocation
+        var target = frame
+        target.origin.x = dragStart.origin.x + mouse.x - dragStart.mouse.x
+        target.origin.y = dragStart.origin.y + mouse.y - dragStart.mouse.y
+
+        guard let screen = NSScreen.screens.first(where: { NSMouseInRect(mouse, $0.frame, false) }) else {
+            setFrameOrigin(target.origin)
+            return
+        }
+
+        let guides = SnapGuides(visibleFrame: screen.visibleFrame, homeTopInset: homeTopInset)
+        let snap = guides.snap(target)
+        let isNewSnap = (snap.snapsCenterX && lastSnap?.snapsCenterX != true)
+            || (snap.snapsCenterY && lastSnap?.snapsCenterY != true)
+            || (snap.snapsHomeTop && lastSnap?.snapsHomeTop != true)
+        // The panel already sits on a guide when a drag starts from there.
+        if isNewSnap && lastSnap != nil {
+            NSHapticFeedbackManager.defaultPerformer.perform(.alignment, performanceTime: .now)
+        }
+        lastSnap = snap
+
+        setFrameOrigin(snap.origin)
+        snapGuideOverlay.show(guides, snapped: snap, on: screen, below: self)
+    }
+
+    private func endDrag() {
+        guard dragStart != nil else { return }
+        dragStart = nil
+        lastSnap = nil
+        snapGuideOverlay.hide()
+        grabCursorView?.isGrabbing = false
+    }
+
+    /// Waits briefly before showing the hand, so shortcuts such as ⌘K don't
+    /// flash it.
+    private func updateGrabCursor(for flags: NSEvent.ModifierFlags) {
+        guard dragStart == nil else { return }
+        hideGrabCursor()
+        guard flags.intersection([.command, .shift, .option, .control]) == .command else { return }
+        let task = DispatchWorkItem { [weak self] in self?.showGrabCursor() }
+        pendingGrabCursor = task
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.2, execute: task)
+    }
+
+    private func showGrabCursor() {
+        guard isVisible, grabCursorView == nil else { return }
+        let view = GrabCursorView(frame: hostingView.bounds)
+        view.autoresizingMask = [.width, .height]
+        hostingView.addSubview(view)
+        grabCursorView = view
+    }
+
+    private func hideGrabCursor() {
+        guard dragStart == nil else { return }
+        pendingGrabCursor?.cancel()
+        pendingGrabCursor = nil
+        guard let view = grabCursorView else { return }
+        view.removeFromSuperview()
+        grabCursorView = nil
+        NSCursor.arrow.set()
+    }
+
     private var localEventMonitor: Any?
 
     private func installKeyMonitor() {
         guard localEventMonitor == nil else { return }
         localEventMonitor = NSEvent.addLocalMonitorForEvents(matching: .keyDown) { [weak self] event in
             guard let self, self.isKeyWindow else { return event }
+            self.hideGrabCursor()
             let flags = event.modifierFlags.intersection(.deviceIndependentFlagsMask)
             let keyCode = Int(event.keyCode)
             let hasCmd = flags.contains(.command)
@@ -479,6 +583,8 @@ final class SearchPanel: NSPanel {
     }
 
     override func orderOut(_ sender: Any?) {
+        endDrag()
+        hideGrabCursor()
         removeKeyMonitor()
         super.orderOut(sender)
     }
