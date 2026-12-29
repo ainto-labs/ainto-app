@@ -60,6 +60,8 @@ enum Theme {
 
     static let resultRowHeight: CGFloat = 48
     static let resultListMaxHeight = listHeight(rowHeight: resultRowHeight)
+    /// The main page with a full list, including its 45pt of footer and divider.
+    static let fullListPanelHeight = searchBarHeight + resultListMaxHeight + 45
 
     /// Rows in the lists beside a preview pane (snippets, AI commands).
     static let listRowHeight: CGFloat = 42

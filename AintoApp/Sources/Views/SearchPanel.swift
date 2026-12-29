@@ -37,7 +37,6 @@ final class SearchPanel: NSPanel {
         self.contentView = hostingView
         self.level = .floating
         self.collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary]
-        self.isMovableByWindowBackground = true
         self.isOpaque = false
         self.backgroundColor = .clear
         self.hasShadow = true
@@ -73,7 +72,19 @@ final class SearchPanel: NSPanel {
             self?.grabSelectionFromPreviousApp(completion: completion)
         }
 
+        NotificationCenter.default.addObserver(
+            self,
+            selector: #selector(contentDidResize),
+            name: NSWindow.didResizeNotification,
+            object: self
+        )
+
         viewModel.loadAISettings()
+    }
+
+    @objc private func contentDidResize() {
+        guard isVisible else { return }
+        settleTop()
     }
 
     /// Whether the user has ever positioned the panel manually.
@@ -86,18 +97,10 @@ final class SearchPanel: NSPanel {
         // Pick up any Settings change to the AI master switch.
         viewModel.loadAISettings()
 
-        if !hasUserPosition {
-            let screen = NSScreen.screens.first(where: {
-                NSMouseInRect(NSEvent.mouseLocation, $0.frame, false)
-            }) ?? NSScreen.main ?? NSScreen.screens.first
-
-            if let screen {
-                let screenFrame = screen.visibleFrame
-                let x = screenFrame.midX - frame.width / 2
-                let y = screenFrame.maxY - (screenFrame.height * 0.25)
-                setFrameOrigin(NSPoint(x: x, y: y))
-            }
-            hasUserPosition = true
+        if !hasUserPosition || reachableScreen == nil {
+            moveToHome()
+        } else {
+            settleTop()
         }
 
         // Do NOT call NSApp.activate — keep the previous app focused
@@ -105,6 +108,23 @@ final class SearchPanel: NSPanel {
         viewModel.selectAll()
         // Pick up apps installed/removed since the last time the panel opened.
         viewModel.refreshApps()
+    }
+
+    /// Default position, on the screen with the mouse.
+    private func moveToHome() {
+        let screen = NSScreen.screens.first(where: {
+            NSMouseInRect(NSEvent.mouseLocation, $0.frame, false)
+        }) ?? NSScreen.main ?? NSScreen.screens.first
+        guard let visible = screen?.visibleFrame else { return }
+
+        if !hasUserPosition {
+            homeTopInset = visible.height * 0.25 - frame.height
+            hasUserPosition = true
+        }
+        chosenScreen = screen
+        chosenTop = visible.maxY - homeTopInset
+        setFrameOrigin(NSPoint(x: visible.midX - frame.width / 2, y: chosenTop - frame.height))
+        settleTop()
     }
 
     func hidePanel() {
@@ -216,11 +236,22 @@ final class SearchPanel: NSPanel {
         window.animationBehavior = .none
         window.level = .floating
 
-        // Position to the right of the main panel
+        // Position to the right of the main panel, or to the left near the
+        // edge of the screen
         let mainFrame = self.frame
-        let x = mainFrame.maxX + 8
-        let y = mainFrame.maxY - hosting.frame.height - 40
-        window.setFrameOrigin(NSPoint(x: x, y: y))
+        let size = hosting.frame.size
+        var origin = NSPoint(x: mainFrame.maxX + 8, y: mainFrame.maxY - size.height - 40)
+        if let visible = reachableScreen?.visibleFrame {
+            if origin.x + size.width > visible.maxX {
+                origin.x = mainFrame.minX - 8 - size.width
+            }
+            // Neither side has room: overlap the panel instead.
+            if origin.x < visible.minX {
+                origin.x = visible.maxX - size.width
+            }
+            origin.y = max(origin.y, visible.minY)
+        }
+        window.setFrameOrigin(origin)
 
         window.orderFront(nil)
         actionWindow = window
@@ -266,12 +297,168 @@ final class SearchPanel: NSPanel {
     // NSPanel override: allow key events even when app is not active
     override var canBecomeKey: Bool { true }
 
+    // MARK: - Dragging
+
+    /// Distance from the top of the screen to the panel where it first opened.
+    private var homeTopInset: CGFloat = 0
+    /// Top edge the user last left the panel at. The panel sits higher than
+    /// this while its content is too tall to fit below it.
+    private var chosenTop: CGFloat = 0
+    private var chosenScreen: NSScreen?
+    /// Mouse position and the panel's top left corner when the drag started.
+    private var dragStart: (mouse: NSPoint, topLeft: NSPoint)?
+    private var lastSnap: SnapGuides.Result?
+    private var grabCursorView: GrabCursorView?
+    private var pendingGrabCursor: DispatchWorkItem?
+    private lazy var snapGuideOverlay = SnapGuideOverlay()
+
+    /// ⌘-drag moves the panel from anywhere on it. Plain drags stay with the
+    /// content, which uses them to select text and press buttons.
+    override func sendEvent(_ event: NSEvent) {
+        switch event.type {
+        case .flagsChanged:
+            updateGrabCursor(for: event.modifierFlags)
+            super.sendEvent(event)
+        case .leftMouseDown where event.modifierFlags.contains(.command):
+            beginDrag()
+        case .leftMouseDown, .rightMouseDown:
+            // A menu swallows the release of ⌘, which would leave the cover
+            // in the way of plain clicks.
+            hideGrabCursor()
+            super.sendEvent(event)
+        case .leftMouseDragged where dragStart != nil:
+            continueDrag()
+        case .leftMouseUp where dragStart != nil:
+            endDrag()
+            if !event.modifierFlags.contains(.command) {
+                hideGrabCursor()
+            }
+        default:
+            super.sendEvent(event)
+        }
+    }
+
+    private func beginDrag() {
+        hideActionPanel()
+        dragStart = (NSEvent.mouseLocation, NSPoint(x: frame.minX, y: frame.maxY))
+        showGrabCursor()
+        grabCursorView?.isGrabbing = true
+    }
+
+    private func continueDrag() {
+        guard let dragStart else { return }
+        let mouse = NSEvent.mouseLocation
+        var target = frame
+        target.origin.x = dragStart.topLeft.x + mouse.x - dragStart.mouse.x
+        target.origin.y = dragStart.topLeft.y + mouse.y - dragStart.mouse.y - frame.height
+
+        let mouseScreen = NSScreen.screens.first { NSMouseInRect(mouse, $0.frame, false) }
+        guard let screen = mouseScreen ?? chosenScreen else { return }
+
+        let guides = SnapGuides(
+            visibleFrame: screen.visibleFrame,
+            homeTopInset: homeTopInset,
+            topRange: topRange(on: screen)
+        )
+        let snap = guides.snap(target)
+        let isNewSnap = (snap.snapsCenterX && lastSnap?.snapsCenterX != true)
+            || (snap.snapsCenterY && lastSnap?.snapsCenterY != true)
+            || (snap.snapsHomeTop && lastSnap?.snapsHomeTop != true)
+        // The panel already sits on a guide when a drag starts from there.
+        if isNewSnap && lastSnap != nil {
+            NSHapticFeedbackManager.defaultPerformer.perform(.alignment, performanceTime: .now)
+        }
+        lastSnap = snap
+
+        chosenScreen = screen
+        chosenTop = snap.origin.y + frame.height
+        setFrameOrigin(snap.origin)
+        snapGuideOverlay.show(guides, snapped: snap, on: screen, below: self)
+    }
+
+    private func endDrag() {
+        guard dragStart != nil else { return }
+        dragStart = nil
+        lastSnap = nil
+        snapGuideOverlay.hide()
+        grabCursorView?.isGrabbing = false
+    }
+
+    /// The screen showing enough of the search bar to grab, if any. There is
+    /// none once the display the panel was on is unplugged. When the panel
+    /// straddles two, the one it was left on wins.
+    private var reachableScreen: NSScreen? {
+        let bar = NSRect(
+            x: frame.minX,
+            y: frame.maxY - Theme.searchBarHeight,
+            width: frame.width,
+            height: Theme.searchBarHeight
+        )
+        let reachable = NSScreen.screens.filter {
+            let shown = $0.visibleFrame.intersection(bar)
+            return shown.width >= 100 && shown.height >= bar.height / 2
+        }
+        return reachable.first { $0 == chosenScreen } ?? reachable.first
+    }
+
+    /// Where the top edge can go without content running off the screen.
+    /// Always leaves room for the full result list, so the search bar stays
+    /// put as results come and go.
+    private func topRange(on screen: NSScreen) -> ClosedRange<CGFloat> {
+        let visible = screen.visibleFrame
+        let lowest = visible.minY + max(frame.height, Theme.fullListPanelHeight)
+        return min(lowest, visible.maxY)...visible.maxY
+    }
+
+    /// Puts the top edge where the user left it, or as close as the content
+    /// and the screen allow.
+    private func settleTop() {
+        guard let screen = reachableScreen else { return }
+        let range = topRange(on: screen)
+        let top = min(max(chosenTop, range.lowerBound), range.upperBound)
+        guard abs(frame.maxY - top) > 0.5 else { return }
+        setFrameOrigin(NSPoint(x: frame.minX, y: top - frame.height))
+    }
+
+    /// Waits briefly before showing the hand, so shortcuts such as ⌘K don't
+    /// flash it.
+    private func updateGrabCursor(for flags: NSEvent.ModifierFlags) {
+        guard dragStart == nil else { return }
+        hideGrabCursor()
+        guard flags.intersection([.command, .shift, .option, .control]) == .command else { return }
+        let task = DispatchWorkItem { [weak self] in
+            guard NSEvent.modifierFlags.contains(.command) else { return }
+            self?.showGrabCursor()
+        }
+        pendingGrabCursor = task
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.2, execute: task)
+    }
+
+    private func showGrabCursor() {
+        guard isVisible, grabCursorView == nil else { return }
+        let view = GrabCursorView(frame: hostingView.bounds)
+        view.autoresizingMask = [.width, .height]
+        hostingView.addSubview(view)
+        grabCursorView = view
+    }
+
+    private func hideGrabCursor() {
+        guard dragStart == nil else { return }
+        pendingGrabCursor?.cancel()
+        pendingGrabCursor = nil
+        guard let view = grabCursorView else { return }
+        view.removeFromSuperview()
+        grabCursorView = nil
+        NSCursor.arrow.set()
+    }
+
     private var localEventMonitor: Any?
 
     private func installKeyMonitor() {
         guard localEventMonitor == nil else { return }
         localEventMonitor = NSEvent.addLocalMonitorForEvents(matching: .keyDown) { [weak self] event in
             guard let self, self.isKeyWindow else { return event }
+            self.hideGrabCursor()
             let flags = event.modifierFlags.intersection(.deviceIndependentFlagsMask)
             let keyCode = Int(event.keyCode)
             let hasCmd = flags.contains(.command)
@@ -479,6 +666,8 @@ final class SearchPanel: NSPanel {
     }
 
     override func orderOut(_ sender: Any?) {
+        endDrag()
+        hideGrabCursor()
         removeKeyMonitor()
         super.orderOut(sender)
     }
