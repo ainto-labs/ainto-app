@@ -679,18 +679,15 @@ final class SearchViewModel: ObservableObject {
         let task = DispatchWorkItem { [weak self] in
             guard let self else { return }
             self.debouncedClipboardFilter = self.clipboardFilter
-            // Search via SQLite instead of in-memory filter
-            self.clipboardItems = self.fetchClipboardItems(query: self.debouncedClipboardFilter, offset: 0)
-            self.clipboardHasMore = self.clipboardItems.count >= self.clipboardPageSize
-            self.clipboardSelectedIndex = 0
-            self.rebuildFilteredClipboardItems()
+            self.loadClipboardItems()
         }
         clipboardFilterTask = task
         DispatchQueue.main.asyncAfter(deadline: .now() + 0.15, execute: task)
     }
 
+    /// Load the first page of items matching the current filter.
     func loadClipboardItems() {
-        clipboardItems = fetchClipboardItems(query: nil, offset: 0)
+        clipboardItems = fetchClipboardItems(query: debouncedClipboardFilter, offset: 0)
         clipboardHasMore = clipboardItems.count >= clipboardPageSize
         clipboardSelectedIndex = 0
         rebuildFilteredClipboardItems()
