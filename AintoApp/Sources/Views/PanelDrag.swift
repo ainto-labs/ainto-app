@@ -8,8 +8,8 @@ struct SnapGuides {
     let centerY: CGFloat
     /// Height of the panel's top edge when it first opens.
     let homeTop: CGFloat
-    /// The panel's top edge can't be dragged below this.
-    let lowestTop: CGFloat
+    /// The panel's top edge can't be dragged outside this range.
+    let topRange: ClosedRange<CGFloat>
 
     struct Result {
         var origin: NSPoint
@@ -18,17 +18,17 @@ struct SnapGuides {
         var snapsHomeTop = false
     }
 
-    init(visibleFrame: NSRect, homeTopInset: CGFloat, lowestTop: CGFloat) {
+    init(visibleFrame: NSRect, homeTopInset: CGFloat, topRange: ClosedRange<CGFloat>) {
         centerX = visibleFrame.midX
         centerY = visibleFrame.midY
         homeTop = visibleFrame.maxY - homeTopInset
-        self.lowestTop = lowestTop
+        self.topRange = topRange
     }
 
     /// Each axis snaps on its own, so the panel can slide along a guide.
     func snap(_ dragged: NSRect) -> Result {
         var frame = dragged
-        frame.origin.y = max(frame.origin.y, lowestTop - frame.height)
+        frame.origin.y = min(max(frame.maxY, topRange.lowerBound), topRange.upperBound) - frame.height
         var result = Result(origin: frame.origin)
 
         if abs(frame.midX - centerX) <= Self.threshold {
@@ -37,8 +37,8 @@ struct SnapGuides {
         }
 
         let centeredTop = centerY + frame.height / 2
-        let toCenter = centeredTop >= lowestTop ? abs(frame.maxY - centeredTop) : .infinity
-        let toHome = homeTop >= lowestTop ? abs(frame.maxY - homeTop) : .infinity
+        let toCenter = topRange.contains(centeredTop) ? abs(frame.maxY - centeredTop) : .infinity
+        let toHome = topRange.contains(homeTop) ? abs(frame.maxY - homeTop) : .infinity
         if min(toCenter, toHome) <= Self.threshold {
             if toCenter <= toHome {
                 result.origin.y = centerY - frame.height / 2

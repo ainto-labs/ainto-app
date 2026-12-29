@@ -121,6 +121,7 @@ final class SearchPanel: NSPanel {
             homeTopInset = visible.height * 0.25 - frame.height
             hasUserPosition = true
         }
+        chosenScreen = screen
         chosenTop = visible.maxY - homeTopInset
         setFrameOrigin(NSPoint(x: visible.midX - frame.width / 2, y: chosenTop - frame.height))
         settleTop()
@@ -235,11 +236,22 @@ final class SearchPanel: NSPanel {
         window.animationBehavior = .none
         window.level = .floating
 
-        // Position to the right of the main panel
+        // Position to the right of the main panel, or to the left near the
+        // edge of the screen
         let mainFrame = self.frame
-        let x = mainFrame.maxX + 8
-        let y = mainFrame.maxY - hosting.frame.height - 40
-        window.setFrameOrigin(NSPoint(x: x, y: y))
+        let size = hosting.frame.size
+        var origin = NSPoint(x: mainFrame.maxX + 8, y: mainFrame.maxY - size.height - 40)
+        if let visible = reachableScreen?.visibleFrame {
+            if origin.x + size.width > visible.maxX {
+                origin.x = mainFrame.minX - 8 - size.width
+            }
+            // Neither side has room: overlap the panel instead.
+            if origin.x < visible.minX {
+                origin.x = visible.maxX - size.width
+            }
+            origin.y = max(origin.y, visible.minY)
+        }
+        window.setFrameOrigin(origin)
 
         window.orderFront(nil)
         actionWindow = window
@@ -292,6 +304,7 @@ final class SearchPanel: NSPanel {
     /// Top edge the user last left the panel at. The panel sits higher than
     /// this while its content is too tall to fit below it.
     private var chosenTop: CGFloat = 0
+    private var chosenScreen: NSScreen?
     /// Mouse position and the panel's top left corner when the drag started.
     private var dragStart: (mouse: NSPoint, topLeft: NSPoint)?
     private var lastSnap: SnapGuides.Result?
@@ -308,6 +321,11 @@ final class SearchPanel: NSPanel {
             super.sendEvent(event)
         case .leftMouseDown where event.modifierFlags.contains(.command):
             beginDrag()
+        case .leftMouseDown, .rightMouseDown:
+            // A menu swallows the release of ⌘, which would leave the cover
+            // in the way of plain clicks.
+            hideGrabCursor()
+            super.sendEvent(event)
         case .leftMouseDragged where dragStart != nil:
             continueDrag()
         case .leftMouseUp where dragStart != nil:
@@ -334,16 +352,13 @@ final class SearchPanel: NSPanel {
         target.origin.x = dragStart.topLeft.x + mouse.x - dragStart.mouse.x
         target.origin.y = dragStart.topLeft.y + mouse.y - dragStart.mouse.y - frame.height
 
-        guard let screen = NSScreen.screens.first(where: { NSMouseInRect(mouse, $0.frame, false) }) else {
-            chosenTop = target.maxY
-            setFrameOrigin(target.origin)
-            return
-        }
+        let mouseScreen = NSScreen.screens.first { NSMouseInRect(mouse, $0.frame, false) }
+        guard let screen = mouseScreen ?? chosenScreen else { return }
 
         let guides = SnapGuides(
             visibleFrame: screen.visibleFrame,
             homeTopInset: homeTopInset,
-            lowestTop: lowestTop(on: screen)
+            topRange: topRange(on: screen)
         )
         let snap = guides.snap(target)
         let isNewSnap = (snap.snapsCenterX && lastSnap?.snapsCenterX != true)
@@ -355,6 +370,7 @@ final class SearchPanel: NSPanel {
         }
         lastSnap = snap
 
+        chosenScreen = screen
         chosenTop = snap.origin.y + frame.height
         setFrameOrigin(snap.origin)
         snapGuideOverlay.show(guides, snapped: snap, on: screen, below: self)
@@ -369,7 +385,8 @@ final class SearchPanel: NSPanel {
     }
 
     /// The screen showing enough of the search bar to grab, if any. There is
-    /// none once the display the panel was on is unplugged.
+    /// none once the display the panel was on is unplugged. When the panel
+    /// straddles two, the one it was left on wins.
     private var reachableScreen: NSScreen? {
         let bar = NSRect(
             x: frame.minX,
@@ -377,25 +394,28 @@ final class SearchPanel: NSPanel {
             width: frame.width,
             height: Theme.searchBarHeight
         )
-        return NSScreen.screens.first {
+        let reachable = NSScreen.screens.filter {
             let shown = $0.visibleFrame.intersection(bar)
             return shown.width >= 100 && shown.height >= bar.height / 2
         }
+        return reachable.first { $0 == chosenScreen } ?? reachable.first
     }
 
-    /// Lowest the top edge can go without content running off the screen.
+    /// Where the top edge can go without content running off the screen.
     /// Always leaves room for the full result list, so the search bar stays
     /// put as results come and go.
-    private func lowestTop(on screen: NSScreen) -> CGFloat {
+    private func topRange(on screen: NSScreen) -> ClosedRange<CGFloat> {
         let visible = screen.visibleFrame
-        return min(visible.minY + max(frame.height, Theme.fullListPanelHeight), visible.maxY)
+        let lowest = visible.minY + max(frame.height, Theme.fullListPanelHeight)
+        return min(lowest, visible.maxY)...visible.maxY
     }
 
-    /// Puts the top edge where the user left it, or higher if the content
-    /// wouldn't fit below it.
+    /// Puts the top edge where the user left it, or as close as the content
+    /// and the screen allow.
     private func settleTop() {
         guard let screen = reachableScreen else { return }
-        let top = max(chosenTop, lowestTop(on: screen))
+        let range = topRange(on: screen)
+        let top = min(max(chosenTop, range.lowerBound), range.upperBound)
         guard abs(frame.maxY - top) > 0.5 else { return }
         setFrameOrigin(NSPoint(x: frame.minX, y: top - frame.height))
     }
@@ -406,7 +426,10 @@ final class SearchPanel: NSPanel {
         guard dragStart == nil else { return }
         hideGrabCursor()
         guard flags.intersection([.command, .shift, .option, .control]) == .command else { return }
-        let task = DispatchWorkItem { [weak self] in self?.showGrabCursor() }
+        let task = DispatchWorkItem { [weak self] in
+            guard NSEvent.modifierFlags.contains(.command) else { return }
+            self?.showGrabCursor()
+        }
         pendingGrabCursor = task
         DispatchQueue.main.asyncAfter(deadline: .now() + 0.2, execute: task)
     }
