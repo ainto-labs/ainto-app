@@ -6,6 +6,20 @@
     <description>Most recent updates to Ainto</description>
     <language>en</language>
     <item>
+      <title>Version 0.2.3</title>
+      <pubDate>Wed, 30 Dec 2026 22:03:32 +0000</pubDate>
+      <sparkle:version>203</sparkle:version>
+      <sparkle:shortVersionString>0.2.3</sparkle:shortVersionString>
+      <sparkle:minimumSystemVersion>14.0</sparkle:minimumSystemVersion>
+      <description><![CDATA[<a href="https://github.com/ainto-labs/ainto-app/releases/tag/v0.2.3">View release notes</a>]]></description>
+      <enclosure
+        url="https://github.com/ainto-labs/ainto-app/releases/download/v0.2.3/Ainto.dmg"
+        length="4684786"
+        type="application/octet-stream"
+        sparkle:edSignature="O72u/CnrFCIdgRoF0FlGKPp5YCMTExO0EJTOmCE39W8RTN/6wQZjw+jiD4ORZITsZaenLbf7H++T/YadaGukBQ=="
+      />
+    </item>
+    <item>
       <title>Version 0.2.2</title>
       <pubDate>Tue, 29 Dec 2026 03:21:53 +0000</pubDate>
       <sparkle:version>202</sparkle:version>
