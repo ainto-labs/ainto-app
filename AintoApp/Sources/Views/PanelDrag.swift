@@ -87,44 +87,47 @@ final class SnapGuideOverlay {
     }
 }
 
+/// Draws the lines as shape layers. Drawing them in `draw(_:)` would back the
+/// view with a bitmap the size of the screen, and the hidden window keeps it.
 private final class SnapGuideView: NSView {
-    private struct Line {
-        let isVertical: Bool
-        let position: CGFloat
-        let isSnapped: Bool
+    private let centerX = CAShapeLayer()
+    private let centerY = CAShapeLayer()
+    private let homeTop = CAShapeLayer()
+
+    init() {
+        super.init(frame: .zero)
+        wantsLayer = true
+        for line in [centerX, centerY, homeTop] {
+            layer?.addSublayer(line)
+        }
     }
 
-    private var lines: [Line] = []
+    required init?(coder: NSCoder) {
+        fatalError("init(coder:) is not supported")
+    }
 
     func update(_ guides: SnapGuides, snapped: SnapGuides.Result, screenOrigin: NSPoint) {
-        lines = [
-            Line(isVertical: true, position: guides.centerX - screenOrigin.x, isSnapped: snapped.snapsCenterX),
-            Line(isVertical: false, position: guides.centerY - screenOrigin.y, isSnapped: snapped.snapsCenterY),
-            Line(isVertical: false, position: guides.homeTop - screenOrigin.y, isSnapped: snapped.snapsHomeTop),
-        ]
-        needsDisplay = true
+        CATransaction.begin()
+        CATransaction.setDisableActions(true)
+        let x = guides.centerX - screenOrigin.x
+        setLine(centerX, from: NSPoint(x: x, y: bounds.minY), to: NSPoint(x: x, y: bounds.maxY), isSnapped: snapped.snapsCenterX)
+        for (line, y, isSnapped) in [
+            (centerY, guides.centerY - screenOrigin.y, snapped.snapsCenterY),
+            (homeTop, guides.homeTop - screenOrigin.y, snapped.snapsHomeTop),
+        ] {
+            setLine(line, from: NSPoint(x: bounds.minX, y: y), to: NSPoint(x: bounds.maxX, y: y), isSnapped: isSnapped)
+        }
+        CATransaction.commit()
     }
 
-    override func draw(_ dirtyRect: NSRect) {
-        for line in lines {
-            let path = NSBezierPath()
-            if line.isVertical {
-                path.move(to: NSPoint(x: line.position, y: bounds.minY))
-                path.line(to: NSPoint(x: line.position, y: bounds.maxY))
-            } else {
-                path.move(to: NSPoint(x: bounds.minX, y: line.position))
-                path.line(to: NSPoint(x: bounds.maxX, y: line.position))
-            }
-            if line.isSnapped {
-                NSColor.controlAccentColor.setStroke()
-                path.lineWidth = 2
-            } else {
-                NSColor.systemGray.withAlphaComponent(0.7).setStroke()
-                path.lineWidth = 1
-                path.setLineDash([6, 6], count: 2, phase: 0)
-            }
-            path.stroke()
-        }
+    private func setLine(_ line: CAShapeLayer, from start: NSPoint, to end: NSPoint, isSnapped: Bool) {
+        let path = CGMutablePath()
+        path.move(to: start)
+        path.addLine(to: end)
+        line.path = path
+        line.strokeColor = (isSnapped ? NSColor.controlAccentColor : NSColor.systemGray.withAlphaComponent(0.7)).cgColor
+        line.lineWidth = isSnapped ? 2 : 1
+        line.lineDashPattern = isSnapped ? nil : [6, 6]
     }
 }
 
